@@ -125,7 +125,7 @@ let dirty = 0; setInterval(() => { if (!dirty) return; dirty = 0; fs.writeFile(L
 const clean = (v, n) => String(v || '').replace(/[\x00-\x1f]/g, '').trim().slice(0, n);
 const int = v => Math.max(0, Math.min(1e7, Math.floor(+v) || 0));
 // ---------- database Neon (Postgres). Aktif bila env DATABASE_URL diisi; tanpa itu hanya lb.json ----------
-// Ditulis tiap 10 menit (dan saat server dimatikan) agar compute Neon sempat tidur dan hemat kuota free plan.
+// Skor ditulis beberapa detik setelah berubah; profil akaun ditulis langsung.
 const changed = new Set(); let pool = null, dbReady = false, writing = Promise.resolve();
 async function dbStart() {
   if (!process.env.DATABASE_URL) return;
@@ -133,10 +133,11 @@ async function dbStart() {
     if (!pool) { const { Pool } = require('pg'); pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 2, connectionTimeoutMillis: 15000 }); pool.on('error', e => console.error('Neon:', e.message)); }
     await pool.query('CREATE TABLE IF NOT EXISTS leaderboard (id text PRIMARY KEY, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())');
     const { rows } = await pool.query('SELECT id, data FROM leaderboard ORDER BY updated_at DESC LIMIT 5000');
-    const merged = new Map(rows.reverse().map(x => [x.id, x.data]));
-    for (const [id, x] of board) { if (changed.has(id) || !merged.has(id)) { merged.delete(id); merged.set(id, x); changed.add(id); } }
-    while (merged.size > 5000) merged.delete(merged.keys().next().value);
-    board = merged; dbReady = true; console.log('Neon tersambung, ' + rows.length + ' pemain dimuat'); dbSave();
+    await pool.query("CREATE TABLE IF NOT EXISTS accounts (id text PRIMARY KEY, username text UNIQUE NOT NULL, pass text NOT NULL, token text, profile jsonb NOT NULL, rc int NOT NULL DEFAULT 0, rd int NOT NULL DEFAULT 0, rt int NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now())");
+    await pool.query('CREATE TABLE IF NOT EXISTS bans (id text PRIMARY KEY)');
+    for (const x of (await pool.query('SELECT id, token FROM accounts')).rows) auth.set(x.id, x.token);
+    for (const x of (await pool.query('SELECT id FROM bans')).rows) bans.add(x.id);
+    board = new Map(rows.reverse().map(x => [x.id, x.data])); changed.clear(); dbReady = true; console.log('Neon tersambung, ' + rows.length + ' pemain dimuat'); dbSave();
   } catch (e) { console.error('Neon gagal, coba lagi 30 detik:', e.message); setTimeout(dbStart, 30000).unref(); }
 }
 function dbSave() {
@@ -148,13 +149,15 @@ function dbSave() {
     } catch (e) { ids.forEach(id => changed.add(id)); console.error('Neon simpan gagal:', e.message); }
   });
 }
-setInterval(dbSave, 600000).unref();
+setInterval(dbSave, 60000).unref();
 
 function lbReply(m) {
   if (!m || !/^[0-9a-f]{24}$/.test(m.id)) return null;
-  board.delete(m.id); board.set(m.id, { n: clean(m.name, 12) || 'Pemain', s: clean(m.school, 30), smash: int(m.smash), asc: int(m.asc), rank: int(m.rank), score: int(m.score) });
+  const ok = !process.env.DATABASE_URL || (dbReady && auth.get(m.id) === m.tok && !bans.has(m.id)); // dengan database: hanya akaun terdaftar masuk leaderboard
+  if (ok) { board.delete(m.id); board.set(m.id, { n: clean(m.name, 12) || 'Pemain', s: clean(m.school, 30), smash: int(m.smash), asc: int(m.asc), rank: int(m.rank), score: int(m.score) });
   if (board.size > 5000) board.delete(board.keys().next().value);
-  dirty = 1; changed.add(m.id); const top = {}, pos = {};
+  dirty = 1; changed.add(m.id); setTimeout(dbSave, 3000).unref(); }
+  const top = {}, pos = {};
   for (const k of KINDS) {
     const l = [...board].filter(([, x]) => k !== 'asc' || x.asc >= 50).sort((a, b) => b[1][k] - a[1][k]);
     top[k] = l.slice(0, 50).map(([id, x]) => ({ n: x.n, s: x.s, v: x[k], r: x.rank, me: id === m.id }));
@@ -163,8 +166,93 @@ function lbReply(m) {
   return { top, pos };
 }
 
+// ---------- akaun + admin ----------
+const auth = new Map(), bans = new Set(), hits = new Map();
+setInterval(() => hits.clear(), 60000).unref();
+const sha = v => crypto.createHash('sha256').update(String(v)).digest();
+const hashPw = (p, salt) => salt + ':' + crypto.scryptSync(String(p), salt, 32).toString('hex');
+const fail = (code, error) => ({ code, error });
+async function api(path_, m, ip) {
+  if (!dbReady) throw fail(503, 'Database belum tersambung');
+  const q = async (t, v) => (await pool.query(t, v)).rows;
+  if (path_ !== '/api/sync') { const n = (hits.get(ip) || 0) + 1; hits.set(ip, n); if (n > 30) throw fail(429, 'Terlalu banyak percubaan, tunggu seminit'); }
+  const token = crypto.randomBytes(24).toString('hex');
+  if (path_ === '/api/register' || path_ === '/api/login') {
+    const user = String(m.user || '').trim().toLowerCase(), pass = String(m.pass || '');
+    if (!/^[a-z0-9_]{3,16}$/.test(user) || pass.length < 6) throw fail(400, 'Nama 3-16 huruf/angka, kata laluan minimum 6');
+    let [a] = await q('SELECT * FROM accounts WHERE username = $1', [user]);
+    if (path_ === '/api/register') {
+      if (a) throw fail(409, 'Nama sudah digunakan');
+      let id = /^[0-9a-f]{24}$/.test(m.profile && m.profile.pid) ? m.profile.pid : crypto.randomBytes(12).toString('hex');
+      if (bans.has(id)) throw fail(403, 'Pemain ini disekat');
+      if (auth.has(id)) id = crypto.randomBytes(12).toString('hex');
+      const profile = { ...m.profile, pid: id };
+      await q('INSERT INTO accounts (id, username, pass, token, profile) VALUES ($1, $2, $3, $4, $5)', [id, user, hashPw(pass, crypto.randomBytes(16).toString('hex')), token, J(profile)]);
+      a = { id, profile };
+    } else {
+      if (!a || hashPw(pass, a.pass.split(':')[0]) !== a.pass) throw fail(401, 'Nama atau kata laluan salah');
+      if (bans.has(a.id)) throw fail(403, 'Akaun ini disekat');
+      await q('UPDATE accounts SET token = $2 WHERE id = $1', [a.id, token]);
+    }
+    auth.set(a.id, token);
+    return { token, user, profile: a.profile };
+  }
+  if (path_ === '/api/sync') {
+    const id = [...auth].find(([, t]) => t === m.token)?.[0];
+    if (!id) throw fail(401, 'Sesi tamat, sila log masuk semula');
+    if (bans.has(id)) throw fail(403, 'Akaun ini disekat');
+    await q('UPDATE accounts SET profile = $2, updated_at = now() WHERE id = $1', [id, J(m.profile || {})]);
+    if (m.quiet) return { ok: 1 };
+    const [r] = await q('UPDATE accounts a SET rc = 0, rd = 0, rt = 0 FROM (SELECT id, rc, rd, rt FROM accounts WHERE id = $1 FOR UPDATE) o WHERE a.id = o.id RETURNING o.rc, o.rd, o.rt', [id]);
+    return { ok: 1, reward: { coin: r.rc, dia: r.rd, tok: r.rt } };
+  }
+  if (path_ !== '/api/admin') throw fail(404, 'Tiada');
+  const KEY = process.env.ADMIN_KEY || '';
+  if (KEY.length < 8) throw fail(503, 'Tetapkan ADMIN_KEY (minimum 8 aksara) di Render');
+  if (!crypto.timingSafeEqual(sha(m.key), sha(KEY))) throw fail(401, 'Kunci admin salah');
+  const id = String(m.id || '');
+  if (m.action === 'delete' || m.action === 'ban') {
+    if (m.action === 'ban') { bans.add(id); await q('INSERT INTO bans (id) VALUES ($1) ON CONFLICT DO NOTHING', [id]); }
+    else { auth.delete(id); await q('DELETE FROM accounts WHERE id = $1', [id]); }
+    board.delete(id); changed.delete(id); await dbSave(); await q('DELETE FROM leaderboard WHERE id = $1', [id]);
+  } else if (m.action === 'unban') { bans.delete(id); await q('DELETE FROM bans WHERE id = $1', [id]); }
+  else if (m.action === 'reward') {
+    const n = v => Math.max(0, Math.min(1e6, Math.floor(+v) || 0));
+    const r = await q('UPDATE accounts SET rc = rc + $2, rd = rd + $3, rt = rt + $4 WHERE id = $1 RETURNING id', [id, n(m.coin), n(m.dia), n(m.tok)]);
+    if (!r.length) throw fail(400, 'Pemain ini belum daftar akaun');
+  }
+  const players = await q("SELECT id, username, profile->>'name' AS name, profile->>'coin' AS coin FROM accounts ORDER BY updated_at DESC LIMIT 500");
+  const known = new Set(players.map(x => x.id));
+  for (const [i, x] of board) if (!known.has(i)) players.push({ id: i, name: x.n });
+  for (const i of bans) if (!players.some(x => x.id === i)) players.push({ id: i, name: '(disekat)' });
+  return { players: players.map(x => ({ ...x, banned: bans.has(x.id) })) };
+}
+
+const ADMIN_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Admin Smash Club</title>
+<style>:root{color-scheme:light dark}body{font:16px system-ui;max-width:640px;margin:auto;padding:16px}input,button{font:inherit;padding:8px;margin:2px}article{border-top:1px solid #8886;padding:8px 0}.n{width:80px}</style>
+<h1>Admin Smash Club</h1><input id="k" type="password" placeholder="Kunci admin"><button id="go">Buka</button><input id="f" placeholder="Cari nama"><p id="msg"></p>
+<p>Reward: <input class="n" id="c" type="number" placeholder="Coin"><input class="n" id="d" type="number" placeholder="Diamond"><input class="n" id="t" type="number" placeholder="Token"></p><div id="list"></div>
+<script>
+const $=i=>document.getElementById(i);let all=[];
+async function call(action,id){msg.textContent='Memuat...';try{const r=await fetch('/api/admin',{method:'POST',body:JSON.stringify({key:$('k').value,action,id,coin:$('c').value,dia:$('d').value,tok:$('t').value})}),j=await r.json();if(!r.ok)throw Error(j.error);all=j.players;msg.textContent=action==='reward'?'Reward dihantar':all.length+' pemain';draw()}catch(e){msg.textContent=e.message}}
+function draw(){$('list').textContent='';const f=$('f').value.toLowerCase();for(const p of all){const label=(p.username||'(tetamu)')+' · '+(p.name||'')+(p.coin?' · '+p.coin+' coin':'')+(p.banned?' · DISEKAT':'');if(!label.toLowerCase().includes(f))continue;const a=document.createElement('article');a.append(Object.assign(document.createElement('div'),{textContent:label}));
+for(const [t,x] of [['Reward','reward'],[p.banned?'Nyahsekat':'Ban',p.banned?'unban':'ban'],['Padam','delete']]){const b=document.createElement('button');b.textContent=t;b.onclick=()=>{if(x==='reward'||b.dataset.ok)return call(x,p.id);b.dataset.ok=1;b.textContent='Pasti?'};a.append(b)}$('list').append(a)}}
+$('go').onclick=()=>call('list');$('f').oninput=draw;
+</script>`;
+
 const srv = http.createServer((req, res) => {
   const p = (req.url || '/').split('?')[0];
+  if (p === '/admin') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(ADMIN_PAGE); }
+  if (p.startsWith('/api/') && req.method === 'POST') {
+    let body = ''; req.on('data', d => { body += d; if (body.length > 30000) req.destroy(); });
+    req.on('end', async () => {
+      let code = 200, out;
+      try { out = await api(p, JSON.parse(body) || {}, String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim()); }
+      catch (e) { code = e.code > 99 ? e.code : 500; out = { error: e.code > 99 ? e.error : 'Ralat server' }; if (code === 500) console.error(e.message); }
+      res.writeHead(code, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }); res.end(J(out));
+    });
+    return;
+  }
   if (p === '/lb' && req.method === 'POST') {
     let body = ''; req.on('data', d => { body += d; if (body.length > 2000) req.destroy(); });
     req.on('end', () => { let r = null; try { r = lbReply(JSON.parse(body)); } catch (e) {} res.writeHead(r ? 200 : 400, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }); res.end(J(r || { ok: 0 })); });
@@ -173,7 +261,7 @@ const srv = http.createServer((req, res) => {
   if ((p === '/' || p === '/index.html') && fs.existsSync(GAME)) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' }); return fs.createReadStream(GAME).pipe(res); }
   if (p === '/sw.js') { const f = path.join(__dirname, 'sw.js'); if (fs.existsSync(f)) { res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' }); return fs.createReadStream(f).pipe(res); } }
   res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
-  res.end(J({ ok: 1, online: online.size, searching: queue.length, rooms: peerjs.size }));
+  res.end(J({ ok: 1, online: online.size, searching: queue.length, rooms: peerjs.size, db: dbReady }));
 });
 srv.on('upgrade', (req, sock) => {
   const u = new URL(req.url, 'http://x'), key = req.headers['sec-websocket-key'], org = req.headers.origin || '';

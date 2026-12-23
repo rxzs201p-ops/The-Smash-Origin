@@ -319,7 +319,7 @@ html:not(.ig) #pad,html:not(.ig) #sk{display:none!important}
 @media (prefers-reduced-motion:reduce){#p41 .e,#p41 .l,#p41 .t,#p41 .s,#p41 .g{animation-duration:.01s!important;animation-delay:0s!important}}
 
 
-#lb .modal{z-index:12}#lbAfk{top:calc(max(env(safe-area-inset-top),calc(var(--u)*1.6)) + var(--u)*6.4);right:calc(var(--u)*19);padding:calc(var(--u)*.6) calc(var(--u)*1.4);background:rgba(10,18,48,.88);border:1px solid rgba(255,255,255,.3);border-radius:4px;font:700 calc(var(--u)*2) system-ui;color:#fde047;pointer-events:none}#lb .gr{z-index:13}
+#lb .modal{z-index:12}#lbAk{top:calc(max(env(safe-area-inset-top),calc(var(--u)*1.6)) + var(--u)*11);right:calc(var(--u)*19);padding:calc(var(--u)*.8) calc(var(--u)*1.6);background:#1d4ed8;border-radius:4px;font:800 calc(var(--u)*2.2) system-ui}#lbAkBox{position:absolute;inset:0;z-index:14;display:none;align-items:center;justify-content:center;background:rgba(2,6,23,.85)}#lbAkBox>div{display:flex;flex-direction:column;gap:6px;width:min(80%,300px);max-height:96%;overflow:auto;padding:12px;background:#0f1b3d;border-radius:6px}#lbAkBox input{font:16px system-ui;padding:6px;user-select:text;-webkit-user-select:text}#lb #lbAkBox button{padding:7px;background:#475569;border-radius:4px}#lbAkBox [hidden]{display:none}#lbAfk{top:calc(max(env(safe-area-inset-top),calc(var(--u)*1.6)) + var(--u)*6.4);right:calc(var(--u)*19);padding:calc(var(--u)*.6) calc(var(--u)*1.4);background:rgba(10,18,48,.88);border:1px solid rgba(255,255,255,.3);border-radius:4px;font:700 calc(var(--u)*2) system-ui;color:#fde047;pointer-events:none}#lb .gr{z-index:13}
 #pg{position:absolute;inset:0;display:none;z-index:10;overflow:hidden;background:linear-gradient(160deg,#171a6b,#0d0f45 55%,#2a1470);color:#fff;text-align:left;font-family:system-ui,sans-serif}
 #pgS{position:absolute;left:0;top:0;width:1536px;height:880px;transform-origin:0 0}
 #pg button{font-family:inherit;color:#fff;cursor:pointer;touch-action:manipulation}#pg button:disabled{opacity:.35}
@@ -2065,7 +2065,7 @@ async function sync(){const base=String(window.SERVER_URL||'').replace(/^ws/i,'h
  if(!base){bErr='Server leaderboard belum diatur.';online=0;paintLb();paintPf();return}
  if(!prof.pid){const u=new Uint8Array(12);crypto.getRandomValues(u);prof.pid=[...u].map(x=>x.toString(16).padStart(2,'0')).join('');save()}
  const c=new AbortController(),t=setTimeout(()=>c.abort(),30000);
- try{const r=await fetch(base+'/lb',{method:'POST',signal:c.signal,body:JSON.stringify({id:prof.pid,name:prof.name,school:prof.school||getCh(prof.cid).t.n,smash:prof.smash,asc:ascSum(),rank:prof.rp,score:prof.score})});
+ try{const r=await fetch(base+'/lb',{method:'POST',signal:c.signal,body:JSON.stringify({tok:(()=>{try{return JSON.parse(localStorage.getItem('sc_akaun')).token}catch(e){}})(),id:prof.pid,name:prof.name,school:prof.school||getCh(prof.cid).t.n,smash:prof.smash,asc:ascSum(),rank:prof.rp,score:prof.score})});
   const d=await r.json();if(!d||!d.top){bErr='Server belum menyokong leaderboard (kemas kini server.js).'}else{board=d;bErr='';online=1}}
  catch(e){online=0;bErr='Tidak dapat hubungi server. Semak internet.'}
  clearTimeout(t);paintLb();paintPf()}
@@ -2111,6 +2111,22 @@ const afkUi=()=>{if(Date.now()<msgHingga)return;afk.textContent='AFK +'+AFK_COIN
 tuntut();save();
 setInterval(()=>{if(document.hidden)return;tuntut();if(root.style.display!='block'){if(Date.now()%10000<1000)save();return}
  if(++afkT>=AFK_SAAT){afkT=0;prof.coin+=AFK_COIN;afkSum+=AFK_COIN;save();eco(1);if($('lbMt').style.display=='flex')stUi()}afkUi()},1000);
+// ---------- akaun: daftar / log masuk, profil disimpan di database ----------
+{const AK='sc_akaun',base=String(window.SERVER_URL||'').replace(/^ws/i,'http').replace(/\/+$/,'');
+let ses=null;try{ses=JSON.parse(localStorage.getItem(AK))}catch(e){}
+const btn=document.createElement('button'),box=document.createElement('div');btn.id='lbAk';btn.className='ui';box.id='lbAkBox';
+box.innerHTML='<div><b>AKAUN</b><input id="akU" placeholder="Nama pengguna" maxlength="16" autocapitalize="none"><input id="akP" type="password" placeholder="Kata laluan (min. 6)"><button id="akD">Daftar</button><button id="akM">Log masuk</button><button id="akK">Log keluar</button><button id="akX">Tutup</button><small id="akS"></small></div>';
+root.appendChild(btn);root.appendChild(box);
+const note=t=>{$('akS').textContent=t},paint=()=>{btn.textContent=ses?'👤 '+ses.user:'👤 Daftar / Log masuk';$('akK').hidden=!ses;$('akU').hidden=$('akP').hidden=$('akD').hidden=$('akM').hidden=!!ses};
+const post=async(u,d,keep)=>{const r=await fetch(base+u,{method:'POST',body:JSON.stringify(d),keepalive:!!keep}),j=await r.json().catch(()=>({error:'Server belum dikemas kini'}));if(!r.ok||j.error){const e=Error(j.error||'Gagal');e.st=r.status;throw e}return j};
+async function akSync(quiet){if(!ses)return;const s=ses;try{const j=await post('/api/sync',{token:s.token,profile:prof,quiet},quiet);if(ses!==s||quiet)return;const w=j.reward;
+ if(w.coin||w.dia||w.tok){prof.coin+=w.coin;prof.dia+=w.dia;prof.tok+=w.tok;save();eco(1);msgHingga=Date.now()+8000;afk.textContent='Reward admin: +'+w.coin+' coin, +'+w.dia+' diamond, +'+w.tok+' token';akSync()}
+ note('Disimpan '+new Date().toLocaleTimeString())}catch(e){if(e.st==401||e.st==403){ses=null;localStorage.removeItem(AK);paint();box.style.display='flex'}note('Belum disimpan: '+e.message)}}
+async function masuk(u){note('Menyambung… (boleh ambil 1 minit)');try{if(!prof.pid){const a=new Uint8Array(12);crypto.getRandomValues(a);prof.pid=[...a].map(x=>x.toString(16).padStart(2,'0')).join('')}
+ const j=await post(u,{user:$('akU').value,pass:$('akP').value,profile:prof});localStorage.setItem(KEY,JSON.stringify(j.profile));localStorage.setItem(AK,JSON.stringify({token:j.token,user:j.user}));Object.assign(prof,j.profile);location.reload()}catch(e){note(e.message)}}
+btn.onclick=()=>{box.style.display='flex';akSync()};$('akX').onclick=()=>{box.style.display='none'};$('akD').onclick=()=>masuk('/api/register');$('akM').onclick=()=>masuk('/api/login');
+$('akK').onclick=async()=>{await akSync();if(!ses)return;if($('akS').textContent.startsWith('Belum'))return;ses=null;localStorage.removeItem(AK);localStorage.removeItem(KEY);location.reload()};
+paint();setTimeout(akSync,1500);setInterval(()=>{if(!document.hidden)akSync()},20000);document.addEventListener('visibilitychange',()=>{if(document.hidden)akSync(1)})}
 $('lbTop').onclick=()=>openPg('l');$('lbP').onclick=()=>openPg('p');
 $('lbPs').onclick=()=>{prof.name=($('lbNi').value.trim()||'Pemain').slice(0,12);prof.school=$('lbSn').value.trim().slice(0,24);NET.sn=prof.school;save();$('lbMp').style.display='none';render();if(pg.style.display=='block')paintPf();sync()};
 // pengaturan
@@ -2118,7 +2134,7 @@ function setUi(){$('lbSnd').textContent=muted?'MATI':'HIDUP'}
 $('lbS').onclick=()=>{setUi();$('lbMs').style.display='flex'};$('lbSx').onclick=()=>{$('lbMs').style.display='none'};
 $('lbSnd').onclick=()=>{muted=!muted;if(MG)MG.gain.value=muted?0:1;sn.textContent=muted?'SUARA: OFF':'SUARA: ON';setUi()};
 $('lbSh').onclick=()=>{$('lbMs').style.display='none';close();showMenu('CARA BERMAIN','Kontrol dan aturan permainan')};
-$('lbSr').onclick=()=>{const b=$('lbSr');if(b.dataset.s){try{localStorage.removeItem(KEY)}catch(e){}location.reload();return}b.dataset.s=1;b.textContent='Yakin? Ketuk lagi';setTimeout(()=>{delete b.dataset.s;b.textContent='Reset'},3000)};
+$('lbSr').onclick=()=>{const b=$('lbSr');if(b.dataset.s){try{localStorage.removeItem('sc_akaun');localStorage.removeItem(KEY)}catch(e){}location.reload();return}b.dataset.s=1;b.textContent='Yakin? Ketuk lagi';setTimeout(()=>{delete b.dataset.s;b.textContent='Reset'},3000)};
 // ---------- Store
 function coinSnd(){try{snd(1250,.07,'square',.05);setTimeout(()=>snd(1700,.12,'square',.05),70)}catch(e){}}
 function stUi(){$('lbT1').textContent=prof.coin;$('lbT2').textContent=prof.dia;$('lbT3').textContent=prof.tok;const ok=Date.now()-prof.daily>=864e5;$('lbTd').disabled=!ok;$('lbTd').textContent=ok?'Ambil':'Sudah';$('lbTx').disabled=prof.dia<5;
