@@ -119,7 +119,7 @@ function onMM(s) {
 
 // ---------- HTTP + upgrade ----------
 // ---------- /lb : leaderboard (disimpan di lb.json; nilai dilaporkan oleh game) ----------
-const LBF = process.env.LB_FILE || path.join(__dirname, 'lb.json'), KINDS = ['smash', 'asc', 'rank', 'score'];
+const LBF = process.env.LB_FILE || path.join(__dirname, 'lb.json'), KINDS = ['smash', 'rank', 'score'];
 let board = new Map(); try { board = new Map(Object.entries(JSON.parse(fs.readFileSync(LBF, 'utf8')))); } catch (e) {}
 let dirty = 0; setInterval(() => { if (!dirty) return; dirty = 0; fs.writeFile(LBF, J(Object.fromEntries(board)), () => {}); }, 5000).unref();
 const clean = (v, n) => String(v || '').replace(/[\x00-\x1f]/g, '').trim().slice(0, n);
@@ -160,13 +160,14 @@ setInterval(dbSave, 60000).unref();
 function lbReply(m) {
   if (!m || !/^[0-9a-f]{24}$/.test(m.id)) return null;
   const ok = !process.env.DATABASE_URL || (dbReady && auth.get(m.id) === m.tok && !bans.has(m.id)); // dengan database: hanya akaun terdaftar masuk leaderboard
-  if (ok) { board.delete(m.id); board.set(m.id, { n: clean(m.name, 12) || 'Pemain', s: clean(m.school, 30), smash: int(m.smash), asc: int(m.asc), rank: int(m.rank), score: int(m.score) });
+  if (ok) { board.delete(m.id); board.set(m.id, { n: clean(m.name, 12) || 'Pemain', s: clean(m.school, 30), smp: int(m.smPt), rank: int(m.rank), score: int(m.score) });
   if (board.size > 5000) board.delete(board.keys().next().value);
   dirty = 1; changed.add(m.id); setTimeout(dbSave, 3000).unref(); }
   const top = {}, pos = {};
   for (const k of KINDS) {
-    const l = [...board].filter(([, x]) => k !== 'asc' || x.asc >= 50).sort((a, b) => b[1][k] - a[1][k]);
-    top[k] = l.slice(0, 50).map(([id, x]) => ({ n: x.n, s: x.s, v: x[k], r: x.rank, me: id === m.id }));
+    const f = k === 'smash' ? 'smp' : k; // smp = poin yang diraih melalui smash (bukan jumlah cubaan smash)
+    const l = [...board].sort((a, b) => (b[1][f] || 0) - (a[1][f] || 0));
+    top[k] = l.slice(0, 50).map(([id, x]) => ({ n: x.n, s: x.s, v: x[f] || 0, r: x.rank, me: id === m.id }));
     pos[k] = l.findIndex(([id]) => id === m.id) + 1;
   }
   return { top, pos };
