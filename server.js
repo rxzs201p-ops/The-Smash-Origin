@@ -178,7 +178,7 @@ function lbReply(m) {
   const tamu = !!process.env.DATABASE_URL && dbReady && !auth.has(m.id) && !!gk && !bans.has(m.id) && (!guests.has(m.id) || guests.get(m.id).gk === gk);
   if (tamu) { // RP dihadkan mengikut jumlah menang, kerana angka tetamu tidak boleh disahkan
     const played = int(m.played), won = Math.min(int(m.won), played);
-    const p = { name: clean(m.name, 12) || 'Pemain', school: clean(m.school, 30), cid: /^\d-\d$/.test(m.cid) ? m.cid : '0-0', xp: int(m.xp), rp: Math.min(int(m.rank), won * 100), score: Math.min(int(m.score), 100), won, played };
+    const p = { name: clean(m.name, 12) || 'Pemain', school: clean(m.school, 30), cid: /^\d-\d$/.test(m.cid) ? m.cid : '0-0', xp: int(m.xp), papar: clean(m.papar, 24), rp: Math.min(int(m.rank), won * 100), score: Math.min(int(m.score), 100), won, played };
     guests.delete(m.id); guests.set(m.id, { gk, p, t: Date.now() });
     if (guests.size > 2000) { const lama = guests.keys().next().value; guests.delete(lama); board.delete(lama); }
     board.delete(m.id); board.set(m.id, { n: p.name, s: p.school, smp: int(m.smPt), rank: p.rp, score: p.score, g: 1 });
@@ -258,7 +258,7 @@ async function social(m, q) {
     const [r] = await q('SELECT id, profile, no FROM accounts WHERE id = $1', [to]);
     if (!r || bans.has(to)) throw fail(404, 'Pemain tidak dijumpai');
     const p = r.profile || {}, t = STAT(p);
-    return { p: { uid: r.id, code: kodUid(r.no), name: clean(p.name, 12) || 'Pemain', school: clean(p.school, 30), xp: int(p.xp), cid: clean(p.cid, 8), rp: t.rp, score: t.score, won: t.won, played: t.played, online: Date.now() - (seen.get(r.id) || 0) < 40000 } };
+    return { p: { uid: r.id, code: kodUid(r.no), name: clean(p.name, 12) || 'Pemain', school: clean(p.school, 30), xp: int(p.xp), cid: clean(p.cid, 8), papar: clean(p.papar, 24), rp: t.rp, score: t.score, won: t.won, played: t.played, online: disambung(r.id) || Date.now() - (seen.get(r.id) || 0) < 100000 } };
   }
   const id = [...auth].find(([, t]) => t === m.token)?.[0];
   if (!id) throw fail(401, 'Sesi tamat, sila log masuk semula');
@@ -267,7 +267,7 @@ async function social(m, q) {
   seen.set(id, Date.now());
   if (m.a === 'me') { const [r] = await q('SELECT no FROM accounts WHERE id = $1', [id]); return { code: kodUid(r && r.no) }; }
   const to = String(m.id || '').slice(0, 40), act = String(m.a || '');
-  const pub = r => { const p = r.profile || {}, t = STAT(p); return { uid: r.id, code: kodUid(r.no), name: clean(p.name, 12) || 'Pemain', school: clean(p.school, 30), xp: int(p.xp), cid: clean(p.cid, 8), rp: t.rp, score: t.score, won: t.won, played: t.played, online: disambung(r.id) || Date.now() - (seen.get(r.id) || 0) < 100000 }; };
+  const pub = r => { const p = r.profile || {}, t = STAT(p); return { uid: r.id, code: kodUid(r.no), name: clean(p.name, 12) || 'Pemain', school: clean(p.school, 30), xp: int(p.xp), cid: clean(p.cid, 8), papar: clean(p.papar, 24), rp: t.rp, score: t.score, won: t.won, played: t.played, online: disambung(r.id) || Date.now() - (seen.get(r.id) || 0) < 100000 }; };
   const rel = () => q('SELECT a, b, ok FROM friends WHERE (a = $1 AND b = $2) OR (a = $2 AND b = $1)', [id, to]);
   const isFriend = async () => (await rel()).some(x => x.ok);
   if (act === 'search') {
