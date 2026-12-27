@@ -59,6 +59,7 @@ const peerjs = new Map();
 function onPeerjs(s) {
   const id = s.q.get('id') || '', tok = s.q.get('token') || '';
   if (!id || id.length > 64) { s.send({ type: 'ERROR', payload: { msg: 'bad id' } }); return s.close(); }
+  if (asing(s.q.get('pid') || '')) { s.send({ type: 'ERROR', payload: { msg: 'Akaun diasingkan daripada multiplayer' } }); return s.close(); }
   const ex = peerjs.get(id);
   if (ex && ex.tok !== tok) { s.send({ type: 'ID-TAKEN', payload: { msg: 'ID is taken' } }); return s.close(); }
   if (ex) ex.s.kill();
@@ -78,9 +79,12 @@ function onPeerjs(s) {
 const online = new Map(), queue = [], used = new Set();
 const genCode = () => { let c; do { c = String(10000000 + crypto.randomInt(90000000)); } while (used.has(c)); used.add(c); setTimeout(() => used.delete(c), 600000); return c; };
 function pump() {
-  while (queue.length >= 2) {
-    const a = queue.shift(), b = queue.shift();
-    if (!a.alive || !b.alive) { if (a.alive) queue.unshift(a); if (b.alive) queue.unshift(b); continue; }
+  for (let i = 0; i < queue.length; i++) {
+    const a = queue[i];
+    if (!a.alive) { queue.splice(i--, 1); continue; }
+    const j = queue.findIndex((b, n) => n > i && b.alive && b.k === a.k);
+    if (j < 0) continue;
+    const b = queue.splice(j, 1)[0]; queue.splice(i--, 1);
     const code = genCode(); a.pair = b; b.pair = a; a.host = true; b.host = false;
     a.send({ t: 'match', code, role: 'host' }); b.send({ t: 'match', code, role: 'guest' });
   }
@@ -96,6 +100,7 @@ function onMM(s) {
     if (m.t === 'hello') {
       const i = String(m.id || '').slice(0, 40);
       if (!i || (online.has(i) && online.get(i) !== s)) { s.send({ t: 'err', m: 'id' }); return s.close(); }
+      const sampai = asing(String(m.pid || '')); if (sampai) { s.send({ t: 'err', m: 'pen', until: sampai }); return s.close(); }
       s.id = i; online.set(i, s); return s.send({ t: 'hi', n: online.size });
     }
     if (!s.id) return;
@@ -108,7 +113,7 @@ function onMM(s) {
         s.send({ t: 'peers', list: a.slice(0, 4).map(x => x.id), n: online.size }); break;
       }
       case 'sig': { const d = online.get(String(m.to)); const raw = J(m.d || {}); if (d && d !== s && raw.length < 16000) d.send({ t: 'sig', from: s.id, d: m.d }); break; }
-      case 'find': if (!s.pair && !queue.includes(s)) { queue.push(s); pump(); } break;
+      case 'find': if (!s.pair && !queue.includes(s)) { s.k = String(m.k || '').slice(0, 32); queue.push(s); pump(); } break;
       case 'ready': if (s.pair && s.host) s.pair.send({ t: 'go' }); break;
       case 'done': if (s.pair) { s.pair.pair = null; s.pair = null; } break;
       case 'cancel': leave(s, true); break;
@@ -135,10 +140,12 @@ async function dbStart() {
     const { rows } = await pool.query('SELECT id, data FROM leaderboard ORDER BY updated_at DESC LIMIT 5000');
     await pool.query("CREATE TABLE IF NOT EXISTS accounts (id text PRIMARY KEY, username text UNIQUE NOT NULL, pass text NOT NULL, token text, profile jsonb NOT NULL, rc int NOT NULL DEFAULT 0, rd int NOT NULL DEFAULT 0, rt int NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now())");
     await pool.query('CREATE TABLE IF NOT EXISTS bans (id text PRIMARY KEY)');
-    for (const x of (await pool.query('SELECT id, token FROM accounts')).rows) auth.set(x.id, x.token);
+    await pool.query('ALTER TABLE accounts ADD COLUMN IF NOT EXISTS pen jsonb');
+    for (const x of (await pool.query('SELECT id, token, pen, profile FROM accounts')).rows) { auth.set(x.id, x.token); if (x.pen) pens.set(x.id, x.pen); stats.set(x.id, STAT(x.profile || {})); }
     await pool.query("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS rk text NOT NULL DEFAULT ''");
     await pool.query("ALTER TABLE bans ADD COLUMN IF NOT EXISTS why text NOT NULL DEFAULT ''");
     await pool.query('CREATE TABLE IF NOT EXISTS settings (k text PRIMARY KEY, v jsonb NOT NULL)');
+    await pool.query('CREATE TABLE IF NOT EXISTS friends (a text NOT NULL, b text NOT NULL, ok boolean NOT NULL DEFAULT false, PRIMARY KEY (a, b))');
     for (const x of (await pool.query('SELECT id, why FROM bans')).rows) bans.set(x.id, x.why);
     cfg = { ...cfg, ...(await pool.query("SELECT v FROM settings WHERE k = 'cfg'")).rows[0]?.v };
     game = (await pool.query("SELECT v FROM settings WHERE k = 'game'")).rows[0]?.v || null;
@@ -159,7 +166,9 @@ setInterval(dbSave, 60000).unref();
 
 function lbReply(m) {
   if (!m || !/^[0-9a-f]{24}$/.test(m.id)) return null;
-  const ok = !process.env.DATABASE_URL || (dbReady && auth.get(m.id) === m.tok && !bans.has(m.id)); // dengan database: hanya akaun terdaftar masuk leaderboard
+  const ok = !process.env.DATABASE_URL || (dbReady && auth.get(m.id) === m.tok && !bans.has(m.id) && !banPen(m.id)); // dengan database: hanya akaun terdaftar masuk leaderboard
+  const t = process.env.DATABASE_URL ? stats.get(m.id) : null; // dengan database, angka diambil dari rekod yang disahkan
+  if (t) m = { ...m, smPt: t.smPt, rank: t.rp, score: t.score };
   if (ok) { board.delete(m.id); board.set(m.id, { n: clean(m.name, 12) || 'Pemain', s: clean(m.school, 30), smp: int(m.smPt), rank: int(m.rank), score: int(m.score) });
   if (board.size > 5000) board.delete(board.keys().next().value);
   dirty = 1; changed.add(m.id); setTimeout(dbSave, 3000).unref(); }
@@ -167,7 +176,7 @@ function lbReply(m) {
   for (const k of KINDS) {
     const f = k === 'smash' ? 'smp' : k; // smp = poin yang diraih melalui smash (bukan jumlah cubaan smash)
     const l = [...board].sort((a, b) => (b[1][f] || 0) - (a[1][f] || 0));
-    top[k] = l.slice(0, 50).map(([id, x]) => ({ n: x.n, s: x.s, v: x[f] || 0, r: x.rank, me: id === m.id }));
+    top[k] = l.slice(0, 50).map(([id, x]) => ({ n: x.n, s: x.s, v: x[f] || 0, r: x.rank, me: id === m.id, uid: process.env.DATABASE_URL ? id : undefined })) /* uid: untuk buka profil dari leaderboard */;
     pos[k] = l.findIndex(([id]) => id === m.id) + 1;
   }
   return { top, pos };
@@ -184,6 +193,101 @@ setInterval(() => hits.clear(), 60000).unref();
 const sha = v => crypto.createHash('sha256').update(String(v)).digest();
 const hashPw = (p, salt) => salt + ':' + crypto.scryptSync(String(p), salt, 32).toString('hex');
 const fail = (code, error) => ({ code, error });
+
+// ---------- KESELAMATAN: had permintaan + kesan penipuan ----------
+// Had seminit. Had IP longgar sebab satu sekolah/rumah berkongsi IP yang sama.
+const LIMIT = { ip: 3000, version: 1200, sync: 20, lb: 12, redeem: 6 };
+const rate = new Map(); setInterval(() => rate.clear(), 60000).unref();
+const over = (k, max) => { const n = (rate.get(k) || 0) + 1; rate.set(k, n); return n > max; };
+const sibuk = 'Terlalu banyak permintaan, tunggu seminit';
+const ipOf = req => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim();
+// Hukuman: -50 RP, -30 score kecemerlangan, ban 12 jam, 3 hari tanpa multiplayer (lawan CPU Nightmare)
+const BAN_MS = 12 * 3600000, ASING_MS = 3 * 86400000, pens = new Map(), stats = new Map();
+const banPen = id => { const p = pens.get(id); return p && p.banUntil > Date.now() ? p : null; };
+const asing = id => { const p = pens.get(id); return p && p.until > Date.now() ? p.until : 0; };
+const banText = p => 'Penipuan (cheat) dikesan. Akaun disekat sehingga ' + new Date(p.banUntil).toLocaleString('ms-MY', { timeZone: 'Asia/Kuala_Lumpur', day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' });
+const STAT = p => ({ rp: int(p.rp), peak: int(p.peak), smPt: int(p.smPt), score: p.score === undefined ? 100 : int(p.score), won: int(p.won), played: int(p.played), quits: int(p.quits) });
+// bandingkan profil baharu dengan yang terakhir disimpan; pulangkan sebab jika mustahil
+function periksa(old, p, saat) {
+  for (const k of ['rp', 'peak', 'smPt', 'score', 'won', 'played']) if (p[k] !== undefined && !(Number.isFinite(+p[k]) && +p[k] >= 0)) return 'nilai ' + k + ' tidak sah';
+  if (old && old.won === undefined) return null; // rekod sangat lama: tiada asas perbandingan
+  const n = STAT(p), o = STAT(old || {}), dm = n.won - o.won, dp = n.played - o.played, menang = Math.max(0, dm);
+  if (n.won > n.played) return 'menang melebihi jumlah match';
+  if (old && dp > 2 + Math.floor(saat / 20)) return 'terlalu banyak match dalam masa singkat';
+  if (old && dm > Math.max(0, dp)) return 'kemenangan tidak sepadan dengan match';
+  if (n.rp - o.rp > 30 * menang) return 'RP naik tidak masuk akal';
+  if (n.peak > Math.max(o.peak, o.rp + 30 * menang)) return 'RP tertinggi tidak masuk akal';
+  if (n.score - o.score > 2 * menang) return 'score kecemerlangan tidak masuk akal';
+  if ((!old || old.smPt !== undefined) && n.smPt - o.smPt > 25 * (Math.max(0, dp) + Math.max(0, n.quits - o.quits) + 1) + Math.floor(saat / 4)) return 'poin smash tidak masuk akal';
+  return null;
+}
+const simpanPen = (id, profile) => pool.query('UPDATE accounts SET pen = $2, profile = $3, updated_at = now() WHERE id = $1', [id, J(pens.get(id) || null), J(profile)]);
+function kemasBoard(id) { const x = board.get(id), t = stats.get(id); if (!x || !t) return; board.set(id, { ...x, smp: t.smPt, rank: t.rp, score: t.score }); dirty = 1; changed.add(id); setTimeout(dbSave, 3000).unref(); }
+// buang semua nilai yang tidak masuk akal (kembali ke rekod sah terakhir) lalu kenakan penalti
+async function hukum(id, asas, profile, why) {
+  const o = STAT(asas || {}), rev = Date.now();
+  pens.set(id, { rev, banUntil: rev + BAN_MS, until: rev + ASING_MS, why, before: o });
+  const fixed = { ...(asas || profile), ...o, rp: Math.max(0, o.rp - 50), score: Math.max(0, o.score - 30), pid: id, penRev: rev };
+  stats.set(id, STAT(fixed)); kemasBoard(id); await simpanPen(id, fixed);
+  cfg.log = [new Date().toISOString().slice(0, 16).replace('T', ' ') + ' CHEAT ' + id + ' · ' + why, ...cfg.log].slice(0, 20); await setKV('cfg', cfg);
+}
+// ---------- sosial: cari pemain, rakan, ajakan PvP tanpa RP ----------
+const seen = new Map(), invites = new Map();
+async function social(m, q) {
+  const id = [...auth].find(([, t]) => t === m.token)?.[0];
+  if (!id) throw fail(401, 'Sesi tamat, sila log masuk semula');
+  if (bans.has(id) || banPen(id)) throw fail(403, 'Akaun ini disekat');
+  if (over('so' + id, 60)) throw fail(429, 'Terlalu kerap, tunggu seminit');
+  seen.set(id, Date.now());
+  const to = String(m.id || '').slice(0, 40), act = String(m.a || '');
+  const pub = r => { const p = r.profile || {}, t = STAT(p); return { uid: r.id, name: clean(p.name, 12) || 'Pemain', school: clean(p.school, 30), xp: int(p.xp), cid: clean(p.cid, 8), rp: t.rp, score: t.score, won: t.won, played: t.played, online: disambung(r.id) || Date.now() - (seen.get(r.id) || 0) < 100000 }; };
+  const rel = () => q('SELECT a, b, ok FROM friends WHERE (a = $1 AND b = $2) OR (a = $2 AND b = $1)', [id, to]);
+  const isFriend = async () => (await rel()).some(x => x.ok);
+  if (act === 'search') {
+    const k = clean(m.q, 24).replace(/[\\%_]/g, '');
+    if (k.length < 2) return { list: [] };
+    const rows = await q("SELECT id, profile FROM accounts WHERE id <> $1 AND (profile->>'name' ILIKE $2 OR id LIKE $3) LIMIT 10", [id, '%' + k + '%', k.toLowerCase() + '%']);
+    return { list: rows.filter(r => !bans.has(r.id)).map(pub) };
+  }
+  if (act === 'profile') {
+    const [r] = await q('SELECT id, profile FROM accounts WHERE id = $1', [to]);
+    if (!r || bans.has(to)) throw fail(404, 'Pemain tidak dijumpai');
+    const x = (await rel())[0];
+    return { p: pub(r), rel: !x ? '' : x.ok ? 'friend' : x.a === id ? 'sent' : 'asked' };
+  }
+  if (act === 'add') {
+    if (to === id || !auth.has(to)) throw fail(400, 'Pemain tidak sah');
+    const x = (await rel())[0];
+    if (!x) {
+      const [c] = await q('SELECT count(*)::int AS n FROM friends WHERE a = $1 OR b = $1', [id]);
+      if (c.n >= 100) throw fail(400, 'Senarai rakan penuh');
+      await q('INSERT INTO friends (a, b) VALUES ($1, $2) ON CONFLICT DO NOTHING', [id, to]);
+    } else if (!x.ok && x.a === to) await q('UPDATE friends SET ok = true WHERE a = $1 AND b = $2', [to, id]);
+    return { ok: 1 };
+  }
+  if (act === 'remove') { await q('DELETE FROM friends WHERE (a = $1 AND b = $2) OR (a = $2 AND b = $1)', [id, to]); return { ok: 1 }; }
+  if (act === 'list') {
+    const rows = await q('SELECT c.id, c.profile, f.ok, f.a FROM friends f JOIN accounts c ON c.id = CASE WHEN f.a = $1 THEN f.b ELSE f.a END WHERE f.a = $1 OR f.b = $1', [id]);
+    return { list: rows.map(r => ({ ...pub(r), rel: r.ok ? 'friend' : r.a === id ? 'sent' : 'asked' })) };
+  }
+  if (act === 'invite') {
+    if (asing(id) || asing(to)) throw fail(403, 'Multiplayer disekat');
+    if (!await isFriend()) throw fail(403, 'Hanya rakan boleh diajak');
+    if (!disambung(to) && Date.now() - (seen.get(to) || 0) > 100000) throw fail(409, 'Pemain tidak dalam talian');
+    const key = crypto.randomBytes(8).toString('hex');
+    invites.set(to, { from: id, key, t: Date.now() }); rtTolak(to, { ev: 'inv' });
+    return { key };
+  }
+  if (act === 'inbox') {
+    const v = invites.get(id);
+    if (!v || Date.now() - v.t > 60000) { invites.delete(id); return { inv: null }; }
+    const [r] = await q('SELECT id, profile FROM accounts WHERE id = $1', [v.from]);
+    return { inv: r ? { key: v.key, from: pub(r) } : null };
+  }
+  if (act === 'done') { invites.delete(id); return { ok: 1 }; }
+  throw fail(400, 'Tindakan tidak sah');
+}
+
 async function api(path_, m, ip) {
   if (!dbReady) throw fail(503, 'Database belum tersambung');
   const q = async (t, v) => (await pool.query(t, v)).rows;
@@ -198,32 +302,54 @@ async function api(path_, m, ip) {
       if (a) throw fail(409, 'Nama sudah digunakan');
       let id = /^[0-9a-f]{24}$/.test(m.profile && m.profile.pid) ? m.profile.pid : crypto.randomBytes(12).toString('hex');
       if (bans.has(id)) throw fail(403, 'Pemain ini disekat');
+      if (banPen(id)) throw fail(403, banText(pens.get(id)));
+      const warisan = asing(id) ? pens.get(id) : null; // akaun baharu pada peranti yang masih diasingkan
       if (auth.has(id)) id = crypto.randomBytes(12).toString('hex');
       const profile = { ...m.profile, pid: id };
       await q('INSERT INTO accounts (id, username, pass, token, profile) VALUES ($1, $2, $3, $4, $5)', [id, user, hashPw(pass, crypto.randomBytes(16).toString('hex')), token, J(profile)]);
-      a = { id, profile };
+      a = { id, profile }; auth.set(id, token); stats.set(id, STAT(profile));
+      const why = periksa(null, profile, 0);
+      if (why) { await hukum(id, null, profile, why); throw fail(403, banText(pens.get(id))); }
+      if (warisan) { pens.set(id, warisan); a.profile = { ...profile, penRev: warisan.rev }; await simpanPen(id, a.profile); }
     } else {
       if (!a || hashPw(pass, a.pass.split(':')[0]) !== a.pass) throw fail(401, 'Nama atau kata laluan salah');
       if (bans.has(a.id)) throw fail(403, 'Akaun ini disekat. ' + bans.get(a.id));
+      if (banPen(a.id)) throw fail(403, banText(pens.get(a.id)));
       await q('UPDATE accounts SET token = $2 WHERE id = $1', [a.id, token]);
     }
     auth.set(a.id, token);
-    return { token, user, profile: a.profile };
+    stats.set(a.id, STAT(a.profile));
+    return { token, user, profile: { ...a.profile, ...STAT(a.profile), penRev: pens.get(a.id)?.rev || 0 }, pen: asing(a.id) };
   }
   if (path_ === '/api/sync') {
     const id = [...auth].find(([, t]) => t === m.token)?.[0];
     if (!id) throw fail(401, 'Sesi tamat, sila log masuk semula');
     if (bans.has(id)) throw fail(403, 'Akaun ini disekat. ' + bans.get(id));
-    await q('UPDATE accounts SET profile = $2, updated_at = now() WHERE id = $1', [id, J(m.profile || {})]);
+    if (banPen(id)) throw fail(403, banText(pens.get(id)));
+    if (over('s' + id, LIMIT.sync)) throw fail(429, sibuk);
+    if (!m.profile || typeof m.profile !== 'object') throw fail(400, 'Profil tiada');
+    const [row] = await q('SELECT profile, updated_at FROM accounts WHERE id = $1', [id]);
+    if (!row) throw fail(401, 'Akaun tiada');
+    const pen = pens.get(id);
+    // peranti belum menerima pembetulan: jangan terima datanya, hantar rekod server
+    if (pen && m.profile.penRev !== pen.rev) return m.quiet ? { ok: 1 } : { ok: 1, fix: { ...row.profile, penRev: pen.rev }, pen: asing(id), reward: { coin: 0, dia: 0, tok: 0, card: '' }, ev: [] };
+    const why = periksa(row.profile, m.profile, (Date.now() - new Date(row.updated_at || Date.now())) / 1000);
+    if (why) { await hukum(id, row.profile, m.profile, why); throw fail(403, banText(pens.get(id))); }
+    const profile = { ...m.profile, pid: id, penRev: pen ? pen.rev : 0 };
+    stats.set(id, STAT(profile));
+    await q('UPDATE accounts SET profile = $2, updated_at = now() WHERE id = $1', [id, J(profile)]);
     if (m.quiet) return { ok: 1 };
     const ev = events.filter(e => e.ends > Date.now());
     const [r] = await q("UPDATE accounts a SET rc = 0, rd = 0, rt = 0, rk = '' FROM (SELECT id, rc, rd, rt, rk FROM accounts WHERE id = $1 FOR UPDATE) o WHERE a.id = o.id RETURNING o.rc, o.rd, o.rt, o.rk", [id]);
-    return { ok: 1, reward: { coin: r.rc, dia: r.rd, tok: r.rt, card: r.rk }, ev };
+    return { ok: 1, reward: { coin: r.rc, dia: r.rd, tok: r.rt, card: r.rk }, ev, pen: asing(id) };
   }
+  if (path_ === '/api/social') return social(m, q);
   if (path_ === '/api/redeem') {
     const id = [...auth].find(([, t]) => t === m.token)?.[0], c = cfg.codes.find(x => x.code === String(m.code || '').trim().toUpperCase());
     const n = (hits.get(ip) || 0) + 1; hits.set(ip, n); if (n > 30) throw fail(429, 'Tunggu seminit');
     if (!id || bans.has(id)) throw fail(401, 'Sila log masuk');
+    if (banPen(id)) throw fail(403, banText(pens.get(id)));
+    if (over('r' + id, LIMIT.redeem)) throw fail(429, sibuk);
     if (!c || c.ids.includes(id) || c.ids.length >= c.max) throw fail(400, 'Kod tidak sah atau sudah digunakan');
     c.ids.push(id); await q('UPDATE accounts SET rc = rc + $2, rd = rd + $3, rt = rt + $4 WHERE id = $1', [id, c.coin, c.dia, c.tok]); await setKV('cfg', cfg);
     return { ok: 1 };
@@ -238,8 +364,13 @@ async function api(path_, m, ip) {
   const saveEv = () => q("INSERT INTO settings (k, v) VALUES ('events', $1) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v", [J(events)]);
   if (a === 'delete' || a === 'ban') {
     if (a === 'ban') { const why = String(m.why || '').slice(0, 100); bans.set(id, why); await q('INSERT INTO bans (id, why) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET why = EXCLUDED.why', [id, why]); }
-    else { auth.delete(id); await q('DELETE FROM accounts WHERE id = $1', [id]); }
+    else { auth.delete(id); pens.delete(id); stats.delete(id); await q('DELETE FROM accounts WHERE id = $1', [id]); }
     board.delete(id); changed.delete(id); await dbSave(); await q('DELETE FROM leaderboard WHERE id = $1', [id]);
+  } else if (a === 'pardon') { // batalkan hukuman cheat dan pulangkan nilai sebelum penalti
+    const pen = pens.get(id); if (!pen) throw fail(400, 'Tiada hukuman');
+    const [row] = await q('SELECT profile FROM accounts WHERE id = $1', [id]);
+    const rev = Date.now(), profile = { ...row.profile, ...pen.before, penRev: rev };
+    pens.set(id, { ...pen, rev, banUntil: 0, until: 0 }); stats.set(id, STAT(profile)); kemasBoard(id); await simpanPen(id, profile);
   } else if (a === 'unban') { bans.delete(id); await q('DELETE FROM bans WHERE id = $1', [id]); }
   else if (a === 'unrank') { board.delete(id); changed.delete(id); await dbSave(); await q('DELETE FROM leaderboard WHERE id = $1', [id]); }
   else if (a === 'kick' || a === 'passwd') {
@@ -273,7 +404,7 @@ async function api(path_, m, ip) {
   const known = new Set(players.map(x => x.id));
   for (const [i, x] of board) if (!known.has(i)) players.push({ id: i, name: x.n });
   for (const i of bans.keys()) if (!players.some(x => x.id === i)) players.push({ id: i, name: '(disekat)' });
-  return { shut: shutInfo(), top: [...board.values()].sort((x, y) => y.score - x.score).slice(0, 10), log: cfg.log, codes: cfg.codes.map(({ ids, ...c }) => ({ ...c, used: ids.length })), ver: game?.ver || 0, players: players.map(x => ({ ...x, banned: bans.has(x.id), why: bans.get(x.id) })), events: events.filter(e => e.ends > Date.now()),
+  return { shut: shutInfo(), top: [...board.values()].sort((x, y) => y.score - x.score).slice(0, 10), log: cfg.log, codes: cfg.codes.map(({ ids, ...c }) => ({ ...c, used: ids.length })), ver: game?.ver || 0, players: players.map(x => ({ ...x, banned: bans.has(x.id), why: bans.get(x.id), cheat: asing(x.id) ? pens.get(x.id).why : '' })), events: events.filter(e => e.ends > Date.now()),
     stats: { akaun: total, disekat: bans.size, online: online.size, mencari: queue.length, bilik: peerjs.size } };
 }
 
@@ -305,18 +436,56 @@ const S=D.shut,t=v=>new Date(v).toLocaleString('ms-MY');$('shutNow').textContent
 $('ver').textContent=D.ver?'Versi dimuat naik: '+new Date(D.ver).toLocaleString():'Menggunakan index.html asal';list()}
 function list(){if(!D)return;$('list').textContent='';const f=$('find').value.toLowerCase(),m=$('filter').value;
 for(const p of D.players){const on=p.seen&&Date.now()-Date.parse(p.seen)<60000,u=p.username||'(tetamu) '+(p.name||'');if(!u.toLowerCase().includes(f)||m==='Online'&&!on||m==='Disekat'&&!p.banned)continue;
-const a=card($('list'),(on?'🟢 ':'⚪ ')+u+(p.banned?' ⛔':''),p.username?(p.name||'')+' · '+(p.coin||0)+' coin · '+(p.dia||0)+' dia · '+(p.tok||0)+' token · dilihat '+new Date(p.seen).toLocaleString()+(p.why?' · sebab: '+p.why:''):'Belum daftar');
-if(p.username){btn(a,'Reward','reward',p.id);btn(a,'Kick','kick',p.id,1);btn(a,'Kata laluan','passwd',p.id,1)}btn(a,p.banned?'Unban':'Ban',p.banned?'unban':'ban',p.id,1,p.banned?'':'red');btn(a,'Buang ranking','unrank',p.id,1);btn(a,'Padam','delete',p.id,1,'red')}}
+const a=card($('list'),(on?'🟢 ':'⚪ ')+u+(p.banned?' ⛔':''),p.username?(p.name||'')+' · '+(p.coin||0)+' coin · '+(p.dia||0)+' dia · '+(p.tok||0)+' token · dilihat '+new Date(p.seen).toLocaleString()+(p.why?' · sebab: '+p.why:'')+(p.cheat?' · ⚠ CHEAT: '+p.cheat:''):'Belum daftar');
+if(p.cheat)btn(a,'Batal hukuman cheat','pardon',p.id,1);if(p.username){btn(a,'Reward','reward',p.id);btn(a,'Kick','kick',p.id,1);btn(a,'Kata laluan','passwd',p.id,1)}btn(a,p.banned?'Unban':'Ban',p.banned?'unban':'ban',p.id,1,p.banned?'':'red');btn(a,'Buang ranking','unrank',p.id,1);btn(a,'Padam','delete',p.id,1,'red')}}
 $('go').onclick=()=>call('list');$('find').oninput=$('filter').onchange=list;
 $('up').onclick=async()=>{const f=$('file').files[0];if(!f)return $('msg').textContent='Pilih fail index.html';$('msg').textContent='Memuat naik...';
 try{const r=await fetch('/api/upload',{method:'POST',headers:{'x-admin-key':encodeURIComponent($('key').value)},body:f}),j=await r.json();if(!r.ok)throw Error(j.error);await call('list');$('msg').textContent='Diterbitkan ✓'}catch(e){$('msg').textContent=e.message}};
 </script>`;
 
+const zlib = require('zlib');
+function hantarJson(req, res, code, o) { let b = Buffer.from(J(o)); const h = { 'content-type': 'application/json', 'access-control-allow-origin': '*' };
+  if (b.length > 800 && /gzip/.test(req.headers['accept-encoding'] || '')) { b = zlib.gzipSync(b); h['content-encoding'] = 'gzip'; }
+  h['content-length'] = b.length; res.writeHead(code, h); res.end(b); }
+
+// ---------- /rt : semua fitur online lewat satu WebSocket (match tetap WebRTC) ----------
+const rtSemua = new Set(), rtPemain = new Map(); // id akaun -> sambungan
+const disambung = id => [...(rtPemain.get(id) || [])].some(s => s.open && auth.get(id) === s.tok);
+function rtTolak(id, o) { for (const s of rtPemain.get(id) || []) if (auth.get(id) === s.tok) s.send(o); }
+const rtSiar = o => { for (const s of rtSemua) s.send(o); };
+function rtBuang(s) { const set = rtPemain.get(s.uid); if (set) { set.delete(s); if (!set.size) rtPemain.delete(s.uid); } s.uid = null; }
+function rtKenal(s, token) { rtBuang(s); if (!token) return;
+  const id = [...auth].find(([, t]) => t === token)?.[0]; if (!id) return;
+  s.uid = id; s.tok = token; if (!rtPemain.has(id)) rtPemain.set(id, new Set()); rtPemain.get(id).add(s);
+  if (invites.has(id)) s.send({ ev: 'inv' }); }
+function versi(id) { const ready = !process.env.DATABASE_URL || dbReady; return { now: Date.now(), ...(ready ? { shut: shutInfo() } : {}), ver: game?.ver || 0, maint: cfg.maint, ban: bans.has(id) ? bans.get(id) || 'Melanggar peraturan' : banPen(id) ? banText(pens.get(id)) : null, ...(ready ? { pen: asing(id) } : {}) }; }
+function onRt(s, ip) {
+  rtSemua.add(s); s.onclose = () => { rtSemua.delete(s); rtBuang(s); };
+  s.onmessage = async t => {
+    let m; try { m = JSON.parse(t); } catch (e) { return; }
+    if (!m || typeof m.p !== 'string') return;
+    const b = m.b && typeof m.b === 'object' ? m.b : {}, balas = (c, o) => s.send({ i: m.i, c, o });
+    try {
+      if (m.p === '/hello') { rtKenal(s, String(b.token || '')); return balas(200, { ok: 1 }); }
+      if (m.p === '/version') return balas(200, versi(String(b.id || '')));
+      if (over('ip' + ip, LIMIT.ip)) return balas(429, { error: sibuk });
+      if (m.p === '/lb') { if (over('lb' + b.id, LIMIT.lb)) return balas(429, { error: sibuk }); const r = closed() ? null : lbReply(b); return balas(r ? 200 : 400, r || { ok: 0 }); }
+      if (!['/api/register', '/api/login', '/api/sync', '/api/redeem', '/api/social'].includes(m.p)) return balas(404, { error: 'Tiada' });
+      const o = await api(m.p, b, ip);
+      if (o && o.token) rtKenal(s, o.token);
+      balas(200, o);
+    } catch (e) { const c = e.code > 99 ? e.code : 500; if (c === 500) console.error(e.message); balas(c, { error: e.code > 99 ? e.error : 'Ralat server' }); }
+  };
+}
+
 const srv = http.createServer((req, res) => {
   const p = (req.url || '/').split('?')[0];
-  if (p === '/version') { res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*', 'cache-control': 'no-store' }); const id = new URL(req.url, 'http://x').searchParams.get('id'); const ready = !process.env.DATABASE_URL || dbReady; return res.end(J({ now: Date.now(), ...(ready ? { shut: shutInfo() } : {}), ver: game?.ver || 0, maint: cfg.maint, ban: bans.has(id) ? bans.get(id) || 'Melanggar peraturan' : null })); }
-  if (p === '/game' && game) { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store' }); return res.end(game.html); }
-  if ((p === '/' || p === '/index.html') && game) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); return res.end(game.html.replace(/<head[^>]*>|<!doctype[^>]*>/i, t => t + '<script>window.GAME_VER=' + game.ver + '</script>')); }
+  const tolak = () => { req.resume(); res.writeHead(429, { 'content-type': 'application/json', 'access-control-allow-origin': '*', 'retry-after': '60' }); res.end(J({ error: sibuk })); };
+  if (p === '/version' && over('v' + ipOf(req), LIMIT.version)) return tolak();
+  if (((p.startsWith('/api/') && p !== '/api/admin' && p !== '/api/upload') || p === '/lb') && over('ip' + ipOf(req), LIMIT.ip)) return tolak();
+  if (p === '/version') { res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*', 'cache-control': 'no-store' }); return res.end(J(versi(new URL(req.url, 'http://x').searchParams.get('id')))); }
+  if (p === '/game' && game) { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store', 'content-length': Buffer.byteLength(game.html) }); return res.end(game.html); }
+  if ((p === '/' || p === '/index.html') && game) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); const h = game.html.replace(/<head[^>]*>|<!doctype[^>]*>/i, t => t + '<script>window.GAME_VER=' + game.ver + '</script>'); res.setHeader('content-length', Buffer.byteLength(h)); return res.end(h); }
   if (p === '/api/upload' && req.method === 'POST') {
     const send = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(J(o)); };
     let ok = false; try { ok = keyOk(decodeURIComponent(req.headers['x-admin-key'] || '')); } catch (e) {}
@@ -325,7 +494,7 @@ const srv = http.createServer((req, res) => {
     req.on('end', async () => {
       const html = Buffer.concat(parts).toString('utf8');
       if (!/<!doctype html/i.test(html) || !html.includes('sc_akaun') || !html.includes('</html>')) return send(400, { error: 'Ini bukan fail game yang lengkap' });
-      try { const g = { ver: Date.now(), html }; await setKV('game', g); game = g; send(200, { ok: 1 }); } catch (e) { send(500, { error: 'Gagal disimpan' }); }
+      try { const g = { ver: Date.now(), html }; await setKV('game', g); game = g; send(200, { ok: 1 }); rtSiar({ ev: 'ver' }); } catch (e) { send(500, { error: 'Gagal disimpan' }); }
     });
     return;
   }
@@ -336,27 +505,28 @@ const srv = http.createServer((req, res) => {
       let code = 200, out;
       try { out = await api(p, JSON.parse(body) || {}, String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim()); }
       catch (e) { code = e.code > 99 ? e.code : 500; out = { error: e.code > 99 ? e.error : 'Ralat server' }; if (code === 500) console.error(e.message); }
-      res.writeHead(code, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }); res.end(J(out));
+      hantarJson(req, res, code, out);
+      if (p === '/api/admin' && code === 200 && !/"action":"list"/.test(body)) rtSiar({ ev: 'ver' });
     });
     return;
   }
   if (p === '/lb' && req.method === 'POST') {
     let body = ''; req.on('data', d => { body += d; if (body.length > 2000) req.destroy(); });
-    req.on('end', () => { let r = null; try { if (!closed()) r = lbReply(JSON.parse(body)); } catch (e) {} res.writeHead(r ? 200 : 400, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }); res.end(J(r || { ok: 0 })); });
+    req.on('end', () => { let r = null; let m; try { m = JSON.parse(body); if (m && over('lb' + m.id, LIMIT.lb)) return tolak(); if (!closed()) r = lbReply(m); } catch (e) {} hantarJson(req, res, r ? 200 : 400, r || { ok: 0 }); });
     return;
   }
-  if ((p === '/' || p === '/index.html') && fs.existsSync(GAME)) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' }); return fs.createReadStream(GAME).pipe(res); }
+  if ((p === '/' || p === '/index.html') && fs.existsSync(GAME)) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache', 'content-length': fs.statSync(GAME).size }); return fs.createReadStream(GAME).pipe(res); }
   if (p === '/sw.js') { const f = path.join(__dirname, 'sw.js'); if (fs.existsSync(f)) { res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' }); return fs.createReadStream(f).pipe(res); } }
   res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
   res.end(J({ ok: 1, online: online.size, searching: queue.length, rooms: peerjs.size, db: dbReady }));
 });
 srv.on('upgrade', (req, sock) => {
   const u = new URL(req.url, 'http://x'), key = req.headers['sec-websocket-key'], org = req.headers.origin || '';
-  if (!key || (u.pathname !== '/mm' && u.pathname !== '/peerjs') || (ORIGINS.length && org && !ORIGINS.includes(org)) || closed()) { sock.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return sock.destroy(); }
+  if (!key || (u.pathname !== '/mm' && u.pathname !== '/peerjs' && u.pathname !== '/rt') || (ORIGINS.length && org && !ORIGINS.includes(org)) || closed()) { sock.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return sock.destroy(); }
   sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' +
     crypto.createHash('sha1').update(key + GUID).digest('base64') + '\r\n\r\n');
   const s = new Sock(sock, u.searchParams); all.add(s);
-  (u.pathname === '/mm' ? onMM : onPeerjs)(s);
+  if (u.pathname === '/rt') onRt(s, String(req.headers['x-forwarded-for'] || sock.remoteAddress).split(',').pop().trim()); else (u.pathname === '/mm' ? onMM : onPeerjs)(s);
   const prev = s.onclose; s.onclose = () => { all.delete(s); prev && prev(); };
 });
 const all = new Set();
