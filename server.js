@@ -126,7 +126,7 @@ function onMM(s) {
 // ---------- /lb : leaderboard (disimpan di lb.json; nilai dilaporkan oleh game) ----------
 const LBF = process.env.LB_FILE || path.join(__dirname, 'lb.json'), KINDS = ['smash', 'rank', 'score'];
 let board = new Map(); try { board = new Map(Object.entries(JSON.parse(fs.readFileSync(LBF, 'utf8')))); } catch (e) {}
-let dirty = 0; setInterval(() => { if (!dirty) return; dirty = 0; fs.writeFile(LBF, J(Object.fromEntries(board)), () => {}); }, 5000).unref();
+let dirty = 0; setInterval(() => { if (!dirty) return; dirty = 0; fs.writeFile(LBF, J(Object.fromEntries([...board].filter(([, x]) => !x.g))), () => {}); }, 5000).unref();
 const clean = (v, n) => String(v || '').replace(/[\x00-\x1f]/g, '').trim().slice(0, n);
 const int = v => Math.max(0, Math.min(1e7, Math.floor(+v) || 0));
 // ---------- database Neon (Postgres). Aktif bila env DATABASE_URL diisi; tanpa itu hanya lb.json ----------
@@ -141,6 +141,12 @@ async function dbStart() {
     await pool.query("CREATE TABLE IF NOT EXISTS accounts (id text PRIMARY KEY, username text UNIQUE NOT NULL, pass text NOT NULL, token text, profile jsonb NOT NULL, rc int NOT NULL DEFAULT 0, rd int NOT NULL DEFAULT 0, rt int NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now())");
     await pool.query('CREATE TABLE IF NOT EXISTS bans (id text PRIMARY KEY)');
     await pool.query('ALTER TABLE accounts ADD COLUMN IF NOT EXISTS pen jsonb');
+    // UID berurutan (000001, 000002, ...). Akaun lama dinomborkan sekali sahaja.
+    await pool.query('CREATE SEQUENCE IF NOT EXISTS account_no');
+    await pool.query('ALTER TABLE accounts ADD COLUMN IF NOT EXISTS no int');
+    await pool.query("UPDATE accounts a SET no = s.n FROM (SELECT id, COALESCE((SELECT max(no) FROM accounts), 0) + row_number() OVER (ORDER BY CASE WHEN profile->>'joined' ~ '^[0-9]{1,15}$' THEN (profile->>'joined')::bigint END NULLS LAST, updated_at, id) AS n FROM accounts WHERE no IS NULL) s WHERE a.id = s.id");
+    await pool.query("SELECT setval('account_no', COALESCE(max(no), 1), max(no) IS NOT NULL) FROM accounts");
+    await pool.query("ALTER TABLE accounts ALTER COLUMN no SET DEFAULT nextval('account_no')");
     for (const x of (await pool.query('SELECT id, token, pen, profile FROM accounts')).rows) { auth.set(x.id, x.token); if (x.pen) pens.set(x.id, x.pen); stats.set(x.id, STAT(x.profile || {})); }
     await pool.query("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS rk text NOT NULL DEFAULT ''");
     await pool.query("ALTER TABLE bans ADD COLUMN IF NOT EXISTS why text NOT NULL DEFAULT ''");
@@ -164,9 +170,20 @@ function dbSave() {
 }
 setInterval(dbSave, 60000).unref();
 
+// pemain tetamu: hanya dalam memori (tidak masuk database, hilang bila server restart)
+const guests = new Map();
 function lbReply(m) {
   if (!m || !/^[0-9a-f]{24}$/.test(m.id)) return null;
-  const ok = !process.env.DATABASE_URL || (dbReady && auth.get(m.id) === m.tok && !bans.has(m.id) && !banPen(m.id)); // dengan database: hanya akaun terdaftar masuk leaderboard
+  const gk = /^[0-9a-f]{32}$/.test(m.gk) ? m.gk : '';
+  const tamu = !!process.env.DATABASE_URL && dbReady && !auth.has(m.id) && !!gk && !bans.has(m.id) && (!guests.has(m.id) || guests.get(m.id).gk === gk);
+  if (tamu) { // RP dihadkan mengikut jumlah menang, kerana angka tetamu tidak boleh disahkan
+    const played = int(m.played), won = Math.min(int(m.won), played);
+    const p = { name: clean(m.name, 12) || 'Pemain', school: clean(m.school, 30), cid: /^\d-\d$/.test(m.cid) ? m.cid : '0-0', xp: int(m.xp), rp: Math.min(int(m.rank), won * 100), score: Math.min(int(m.score), 100), won, played };
+    guests.delete(m.id); guests.set(m.id, { gk, p, t: Date.now() });
+    if (guests.size > 2000) { const lama = guests.keys().next().value; guests.delete(lama); board.delete(lama); }
+    board.delete(m.id); board.set(m.id, { n: p.name, s: p.school, smp: int(m.smPt), rank: p.rp, score: p.score, g: 1 });
+  } else if (gk && auth.get(m.id) === m.tok) for (const [gid, g] of guests) if (g.gk === gk) { guests.delete(gid); board.delete(gid); } // sudah daftar: buang salinan tetamu
+  const ok = !tamu && (!process.env.DATABASE_URL || (dbReady && auth.get(m.id) === m.tok && !bans.has(m.id) && !banPen(m.id))); // tetamu diuruskan di atas
   const t = process.env.DATABASE_URL ? stats.get(m.id) : null; // dengan database, angka diambil dari rekod yang disahkan
   if (t) m = { ...m, smPt: t.smPt, rank: t.rp, score: t.score };
   if (ok) { board.delete(m.id); board.set(m.id, { n: clean(m.name, 12) || 'Pemain', s: clean(m.school, 30), smp: int(m.smPt), rank: int(m.rank), score: int(m.score) });
@@ -233,24 +250,34 @@ async function hukum(id, asas, profile, why) {
 }
 // ---------- sosial: cari pemain, rakan, ajakan PvP tanpa RP ----------
 const seen = new Map(), invites = new Map();
+const kodUid = n => n ? String(n).padStart(6, '0') : '';
 async function social(m, q) {
+  if (m.a === 'view') { // lihat profil sahaja: tidak perlu akaun
+    const to = String(m.id || '').slice(0, 40), g = guests.get(to);
+    if (g) return { p: { uid: to, ...g.p, guest: 1, online: Date.now() - g.t < 180000 } };
+    const [r] = await q('SELECT id, profile, no FROM accounts WHERE id = $1', [to]);
+    if (!r || bans.has(to)) throw fail(404, 'Pemain tidak dijumpai');
+    const p = r.profile || {}, t = STAT(p);
+    return { p: { uid: r.id, code: kodUid(r.no), name: clean(p.name, 12) || 'Pemain', school: clean(p.school, 30), xp: int(p.xp), cid: clean(p.cid, 8), rp: t.rp, score: t.score, won: t.won, played: t.played, online: Date.now() - (seen.get(r.id) || 0) < 40000 } };
+  }
   const id = [...auth].find(([, t]) => t === m.token)?.[0];
   if (!id) throw fail(401, 'Sesi tamat, sila log masuk semula');
   if (bans.has(id) || banPen(id)) throw fail(403, 'Akaun ini disekat');
   if (over('so' + id, 60)) throw fail(429, 'Terlalu kerap, tunggu seminit');
   seen.set(id, Date.now());
+  if (m.a === 'me') { const [r] = await q('SELECT no FROM accounts WHERE id = $1', [id]); return { code: kodUid(r && r.no) }; }
   const to = String(m.id || '').slice(0, 40), act = String(m.a || '');
-  const pub = r => { const p = r.profile || {}, t = STAT(p); return { uid: r.id, name: clean(p.name, 12) || 'Pemain', school: clean(p.school, 30), xp: int(p.xp), cid: clean(p.cid, 8), rp: t.rp, score: t.score, won: t.won, played: t.played, online: disambung(r.id) || Date.now() - (seen.get(r.id) || 0) < 100000 }; };
+  const pub = r => { const p = r.profile || {}, t = STAT(p); return { uid: r.id, code: kodUid(r.no), name: clean(p.name, 12) || 'Pemain', school: clean(p.school, 30), xp: int(p.xp), cid: clean(p.cid, 8), rp: t.rp, score: t.score, won: t.won, played: t.played, online: disambung(r.id) || Date.now() - (seen.get(r.id) || 0) < 100000 }; };
   const rel = () => q('SELECT a, b, ok FROM friends WHERE (a = $1 AND b = $2) OR (a = $2 AND b = $1)', [id, to]);
   const isFriend = async () => (await rel()).some(x => x.ok);
   if (act === 'search') {
     const k = clean(m.q, 24).replace(/[\\%_]/g, '');
     if (k.length < 2) return { list: [] };
-    const rows = await q("SELECT id, profile FROM accounts WHERE id <> $1 AND (profile->>'name' ILIKE $2 OR id LIKE $3) LIMIT 10", [id, '%' + k + '%', k.toLowerCase() + '%']);
+    const rows = await q("SELECT id, profile, no FROM accounts WHERE id <> $1 AND (profile->>'name' ILIKE $2 OR no = $3) LIMIT 10", [id, '%' + k + '%', /^\d{1,9}$/.test(k) ? Number(k) : 0]);
     return { list: rows.filter(r => !bans.has(r.id)).map(pub) };
   }
   if (act === 'profile') {
-    const [r] = await q('SELECT id, profile FROM accounts WHERE id = $1', [to]);
+    const [r] = await q('SELECT id, profile, no FROM accounts WHERE id = $1', [to]);
     if (!r || bans.has(to)) throw fail(404, 'Pemain tidak dijumpai');
     const x = (await rel())[0];
     return { p: pub(r), rel: !x ? '' : x.ok ? 'friend' : x.a === id ? 'sent' : 'asked' };
@@ -267,7 +294,7 @@ async function social(m, q) {
   }
   if (act === 'remove') { await q('DELETE FROM friends WHERE (a = $1 AND b = $2) OR (a = $2 AND b = $1)', [id, to]); return { ok: 1 }; }
   if (act === 'list') {
-    const rows = await q('SELECT c.id, c.profile, f.ok, f.a FROM friends f JOIN accounts c ON c.id = CASE WHEN f.a = $1 THEN f.b ELSE f.a END WHERE f.a = $1 OR f.b = $1', [id]);
+    const rows = await q('SELECT c.id, c.profile, c.no, f.ok, f.a FROM friends f JOIN accounts c ON c.id = CASE WHEN f.a = $1 THEN f.b ELSE f.a END WHERE f.a = $1 OR f.b = $1', [id]);
     return { list: rows.map(r => ({ ...pub(r), rel: r.ok ? 'friend' : r.a === id ? 'sent' : 'asked' })) };
   }
   if (act === 'invite') {
@@ -281,7 +308,7 @@ async function social(m, q) {
   if (act === 'inbox') {
     const v = invites.get(id);
     if (!v || Date.now() - v.t > 60000) { invites.delete(id); return { inv: null }; }
-    const [r] = await q('SELECT id, profile FROM accounts WHERE id = $1', [v.from]);
+    const [r] = await q('SELECT id, profile, no FROM accounts WHERE id = $1', [v.from]);
     return { inv: r ? { key: v.key, from: pub(r) } : null };
   }
   if (act === 'done') { invites.delete(id); return { ok: 1 }; }
